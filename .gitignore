@@ -1,0 +1,11 @@
+node_modules/
+.next/
+out/
+build/
+*.log
+.env*
+.DS_Store
+
+# Firebase service-account credentials — NEVER commit
+*firebase-adminsdk*.json
+service-account*.json

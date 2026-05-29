@@ -1,0 +1,123 @@
+rules_version = '2';
+
+// Roles:
+//  - superadmin: hardcoded email (mbilalsafdar77@gmail.com). Full access.
+//  - teacher: role==='teacher'. Reads/writes only their assigned class + its students.
+//  - student: role==='student'. Reads/writes only own data.
+//
+// Cross-cohort visibility (the leaderboard) is served from a server-maintained
+// snapshot at /leaderboard/global — clients never read other users' docs directly.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() { return request.auth != null; }
+    function isSelf(uid)  { return isSignedIn() && request.auth.uid == uid; }
+    function adminEmail() { return 'mbilalsafdar77@gmail.com'; }
+
+    function profileOf(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data;
+    }
+    function hasProfile(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid));
+    }
+    function myRole() {
+      return hasProfile(request.auth.uid)
+        ? profileOf(request.auth.uid).role
+        : 'student';
+    }
+    function isSuperadmin() {
+      return isSignedIn() && (myRole() == 'superadmin' ||
+        (hasProfile(request.auth.uid) && profileOf(request.auth.uid).isAdmin == true));
+    }
+    function isTeacher() {
+      return isSignedIn() && myRole() == 'teacher';
+    }
+    function isStaff() { return isSuperadmin() || isTeacher(); }
+    function teacherClassId() {
+      return hasProfile(request.auth.uid)
+        ? profileOf(request.auth.uid).classId
+        : null;
+    }
+
+    /* ============== Classes ============== */
+    match /classes/{classId} {
+      // Any signed-in user can read class docs (students need their class's tasks
+      // + leaderboard renders class names via the server-maintained snapshot)
+      allow read: if isSignedIn();
+      allow create, delete: if isSuperadmin();
+      allow update: if isSuperadmin()
+        || (isTeacher() && teacherClassId() == classId);
+    }
+
+    /* ============== Leaderboard snapshot ============== */
+    match /leaderboard/{doc} {
+      // Anyone signed in can read the (already-redacted) top-N snapshot
+      allow read: if isSignedIn();
+      // Only the Admin SDK writes here (server-side; bypasses rules)
+      allow write: if false;
+    }
+
+    /* ============== Users ============== */
+    match /users/{uid} {
+      // TIGHT READS:
+      //  - self
+      //  - any staff for their own profile lookup at sign-in (covered by isSelf)
+      //  - superadmin reads anyone
+      //  - teacher reads users whose classId matches their own (so they can
+      //    list/view their class's students), plus their own profile
+      allow read: if isSelf(uid)
+        || isSuperadmin()
+        || (isTeacher() && (
+              resource.data.classId == teacherClassId()
+              || resource.data.role == 'teacher'
+              || resource.data.role == 'superadmin'
+           ));
+
+      // Creates (rare from client; staff use Admin SDK via /api/users):
+      //  - admin/teacher creating others (also goes through API)
+      //  - self-bootstrap for the hardcoded admin email on first login
+      allow create: if isStaff()
+        || (isSelf(uid)
+            && request.auth.token.email == adminEmail()
+            && request.resource.data.role == 'superadmin');
+
+      // Updates:
+      //  - Self may only touch points + pointsUpdatedAt
+      //  - Staff: full
+      allow update: if isStaff()
+        || (isSelf(uid) && onlyChanges(['points', 'pointsUpdatedAt']));
+
+      allow delete: if isSuperadmin();
+
+      /* ============== Day docs ============== */
+      match /days/{date} {
+        allow read: if isSelf(uid) || isStaff();
+        allow create: if isSelf(uid);
+        allow update: if isSelf(uid) && checksAreOnlyAdditive();
+        allow delete: if isSuperadmin();
+      }
+    }
+
+    /* ============== Legacy global config (kept readable; not used) ============== */
+    match /config/{doc} {
+      allow read: if isSignedIn();
+      allow write: if isSuperadmin();
+    }
+
+    /* ---------- helpers ---------- */
+
+    function onlyChanges(allowed) {
+      return request.resource.data.diff(resource.data).changedKeys().hasOnly(allowed.toSet());
+    }
+
+    function checksAreOnlyAdditive() {
+      return !('checks' in request.resource.data)
+        || !('checks' in resource.data)
+        || (
+          request.resource.data.checks.diff(resource.data.checks).removedKeys().size() == 0
+          && request.resource.data.checks.diff(resource.data.checks).changedKeys().size() == 0
+        );
+    }
+  }
+}
